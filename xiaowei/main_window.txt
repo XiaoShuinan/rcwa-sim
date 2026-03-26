@@ -1,0 +1,2086 @@
+from __future__ import annotations
+
+import csv
+import json
+import re
+import time
+import traceback
+from dataclasses import asdict, dataclass
+from pathlib import Path
+from time import perf_counter
+
+import numpy as np
+from matplotlib.backends.backend_qtagg import FigureCanvasQTAgg, NavigationToolbar2QT
+from matplotlib.figure import Figure
+from PySide6.QtCore import QThread, Qt, Signal
+from PySide6.QtGui import QAction, QActionGroup, QFont, QIcon
+from PySide6.QtWidgets import (
+    QApplication,
+    QCheckBox,
+    QComboBox,
+    QDialog,
+    QDoubleSpinBox,
+    QFileDialog,
+    QFormLayout,
+    QFrame,
+    QGridLayout,
+    QHBoxLayout,
+    QLabel,
+    QLineEdit,
+    QMainWindow,
+    QMessageBox,
+    QPlainTextEdit,
+    QPushButton,
+    QScrollArea,
+    QSizePolicy,
+    QSpinBox,
+    QSplitter,
+    QToolBar,
+    QVBoxLayout,
+    QWidget,
+)
+
+from ..localization import LanguageCode, t
+from ..materials import BUILTIN_MATERIALS
+from ..models import ConvergenceEntry, MaterialSpec, ReferenceData, SimulationParams, SimulationResult
+from ..reference import load_reference_data
+from ..solver import blaze_geometry, rayleigh_anomalies, run_convergence_study, run_simulation
+from .about_dialog import AboutDialog
+from .help_dialog import HelpDialog
+
+
+STRUCTURE_ITEMS = [
+    ("structure_blazed_grating", "blazed_grating"),
+    ("structure_gmr_filter", "gmr_filter"),
+    ("structure_metal_wire_grid", "metal_wire_grid"),
+    ("structure_metasurface_1d", "metasurface_1d"),
+]
+
+POLARIZATION_ITEMS = [
+    ("pol_te", "TE"),
+    ("pol_tm", "TM"),
+    ("pol_unpolarized", "Unpolarized"),
+]
+
+MATERIAL_MODE_ITEMS = [
+    ("mode_builtin", "builtin"),
+    ("mode_csv", "csv"),
+    ("mode_custom", "custom"),
+]
+
+
+def project_root() -> Path:
+    return Path(__file__).resolve().parents[2]
+
+
+def default_file(name: str) -> str:
+    candidate = project_root() / name
+    return str(candidate) if candidate.exists() else ""
+
+
+def structure_label(structure_type: str) -> str:
+    for key, value in STRUCTURE_ITEMS:
+        if value == structure_type:
+            return key
+    return structure_type
+
+
+@dataclass(slots=True)
+class DiffractionSettingsState:
+    reference_enabled: bool = False
+    reference_path: str = ""
+    conv_layers: str = "60, 80, 100"
+    conv_harmonics: str = "51, 75, 101"
+    axis_auto: bool = True
+    axis_x_min: float = 0.9
+    axis_x_max: float = 2.0
+    axis_y_min: float = 0.0
+    axis_y_max: float = 100.0
+    popout_enabled: bool = False
+
+
+class TaskThread(QThread):
+    progress = Signal(str)
+    succeeded = Signal(object)
+    failed = Signal(str)
+
+    def __init__(self, fn, *args, **kwargs):
+        super().__init__()
+        self.fn = fn
+        self.args = args
+        self.kwargs = kwargs
+
+    def run(self) -> None:
+        try:
+            result = self.fn(*self.args, progress=self.progress.emit, **self.kwargs)
+            self.succeeded.emit(result)
+        except Exception:
+            self.failed.emit(traceback.format_exc())
+
+
+class PlotCanvas(FigureCanvasQTAgg):
+    def __init__(self) -> None:
+        self.figure = Figure(figsize=(9.8, 6.6), dpi=110, facecolor="white")
+        self.ax = self.figure.add_subplot(111)
+        self.font_family = "Source Han Sans SC"
+        self.theme_mode = "light"
+        super().__init__(self.figure)
+        self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
+        self.setMinimumHeight(460)
+        self.updateGeometry()
+        self.style_axes()
+
+    def style_axes(self) -> None:
+        self.ax.clear()
+        if self.theme_mode == "dark":
+            face = "#111827"
+            text = "#E5E7EB"
+            grid_major = 0.22
+            grid_minor = 0.10
+            self.figure.set_facecolor("#111827")
+        else:
+            face = "white"
+            text = "#182230"
+            grid_major = 0.18
+            grid_minor = 0.08
+            self.figure.set_facecolor("white")
+        self.ax.set_facecolor(face)
+        self.ax.grid(True, which="major", alpha=grid_major)
+        self.ax.grid(True, which="minor", alpha=grid_minor)
+        self.ax.minorticks_on()
+        self.ax.tick_params(labelsize=11, colors=text, pad=8)
+        self.ax.xaxis.label.set_color(text)
+        self.ax.yaxis.label.set_color(text)
+        self.ax.title.set_color(text)
+        for spine in self.ax.spines.values():
+            spine.set_color(text)
+        for item in (
+            self.ax.xaxis.label,
+            self.ax.yaxis.label,
+            self.ax.title,
+            *self.ax.get_xticklabels(),
+            *self.ax.get_yticklabels(),
+        ):
+            item.set_fontfamily(self.font_family)
+        self.figure.subplots_adjust(left=0.15, right=0.985, bottom=0.24, top=0.95)
+
+
+class ResultPlotWindow(QDialog):
+    def __init__(self, title: str, font_family: str, theme_mode: str, parent=None) -> None:
+        super().__init__(parent)
+        self.setModal(False)
+        self.resize(1120, 760)
+        self.title_label = QLabel(title)
+        self.title_label.setObjectName("plotTitle")
+        self.canvas = PlotCanvas()
+        self.canvas.font_family = font_family
+        self.canvas.theme_mode = theme_mode
+        self.canvas.style_axes()
+        self.toolbar = NavigationToolbar2QT(self.canvas, self)
+        self._build_ui()
+
+    def _build_ui(self) -> None:
+        root = QVBoxLayout(self)
+        root.setContentsMargins(16, 16, 16, 16)
+        root.setSpacing(10)
+        root.addWidget(self.title_label)
+        root.addWidget(self.toolbar)
+        root.addWidget(self.canvas, 1)
+
+    def sync_style(self, title: str, font_family: str, theme_mode: str) -> None:
+        self.setWindowTitle(title)
+        self.title_label.setText(title)
+        self.canvas.font_family = font_family
+        self.canvas.theme_mode = theme_mode
+        self.canvas.style_axes()
+
+
+class DiffractionSettingsDialog(QDialog):
+    def __init__(self, language: LanguageCode, state: DiffractionSettingsState, parent=None) -> None:
+        super().__init__(parent)
+        self.language = language
+        self.setModal(True)
+        self.resize(560, 420)
+        self.setWindowTitle(t(language, "dialog_diffraction_settings"))
+        self._build_ui(state)
+
+    def _build_ui(self, state: DiffractionSettingsState) -> None:
+        root = QVBoxLayout(self)
+        root.setContentsMargins(18, 18, 18, 18)
+        root.setSpacing(12)
+
+        form = QFormLayout()
+        form.setSpacing(10)
+
+        self.reference_enabled = QCheckBox(t(self.language, "label_enable_reference"))
+        self.reference_enabled.setChecked(state.reference_enabled)
+        self.reference_path = QLineEdit(state.reference_path)
+        self.reference_browse = QPushButton(t(self.language, "btn_browse"))
+        reference_row = QHBoxLayout()
+        reference_row.addWidget(self.reference_path, 1)
+        reference_row.addWidget(self.reference_browse)
+
+        self.conv_layers = QLineEdit(state.conv_layers)
+        self.conv_harmonics = QLineEdit(state.conv_harmonics)
+        self.axis_auto = QCheckBox(t(self.language, "plot_auto_limits"))
+        self.axis_auto.setChecked(state.axis_auto)
+        self.axis_x_min = self._axis_spin(state.axis_x_min, 4)
+        self.axis_x_max = self._axis_spin(state.axis_x_max, 4)
+        self.axis_y_min = self._axis_spin(state.axis_y_min, 2)
+        self.axis_y_max = self._axis_spin(state.axis_y_max, 2)
+        self.popout_enabled = QCheckBox(t(self.language, "label_popout_plot"))
+        self.popout_enabled.setChecked(state.popout_enabled)
+
+        x_row = QHBoxLayout()
+        x_row.addWidget(QLabel(t(self.language, "plot_x_min")))
+        x_row.addWidget(self.axis_x_min)
+        x_row.addWidget(QLabel(t(self.language, "plot_x_max")))
+        x_row.addWidget(self.axis_x_max)
+
+        y_row = QHBoxLayout()
+        y_row.addWidget(QLabel(t(self.language, "plot_y_min")))
+        y_row.addWidget(self.axis_y_min)
+        y_row.addWidget(QLabel(t(self.language, "plot_y_max")))
+        y_row.addWidget(self.axis_y_max)
+
+        hint = QLabel(t(self.language, "reference_hint"))
+        hint.setObjectName("softNote")
+        hint.setWordWrap(True)
+
+        form.addRow(self.reference_enabled)
+        form.addRow(t(self.language, "label_reference_file"), self._wrap_layout(reference_row))
+        form.addRow(t(self.language, "label_conv_layers"), self.conv_layers)
+        form.addRow(t(self.language, "label_conv_harmonics"), self.conv_harmonics)
+        form.addRow(self.axis_auto)
+        form.addRow("X", self._wrap_layout(x_row))
+        form.addRow("Y", self._wrap_layout(y_row))
+        form.addRow(self.popout_enabled)
+
+        button_row = QHBoxLayout()
+        button_row.addStretch(1)
+        cancel_button = QPushButton(t(self.language, "cancel"))
+        ok_button = QPushButton(t(self.language, "ok"))
+        cancel_button.clicked.connect(self.reject)
+        ok_button.clicked.connect(self.accept)
+        button_row.addWidget(cancel_button)
+        button_row.addWidget(ok_button)
+
+        self.reference_enabled.toggled.connect(self._sync_reference_controls)
+        self.axis_auto.toggled.connect(self._sync_axis_controls)
+        self.reference_browse.clicked.connect(self._browse_reference)
+        self._sync_reference_controls()
+        self._sync_axis_controls()
+
+        root.addLayout(form)
+        root.addWidget(hint)
+        root.addLayout(button_row)
+
+    def _axis_spin(self, value: float, decimals: int) -> QDoubleSpinBox:
+        widget = QDoubleSpinBox()
+        widget.setRange(-1.0e6, 1.0e6)
+        widget.setDecimals(decimals)
+        widget.setSingleStep(0.1)
+        widget.setValue(value)
+        widget.setButtonSymbols(QSpinBox.ButtonSymbols.NoButtons)
+        return widget
+
+    def _wrap_layout(self, layout: QHBoxLayout) -> QWidget:
+        widget = QWidget()
+        widget.setLayout(layout)
+        return widget
+
+    def _browse_reference(self) -> None:
+        file_path, _ = QFileDialog.getOpenFileName(
+            self,
+            t(self.language, "file_dialog_choose_reference"),
+            str(project_root()),
+            "Excel Files (*.xlsx)",
+        )
+        if file_path:
+            self.reference_path.setText(file_path)
+
+    def _sync_reference_controls(self) -> None:
+        enabled = self.reference_enabled.isChecked()
+        self.reference_path.setEnabled(enabled)
+        self.reference_browse.setEnabled(enabled)
+
+    def _sync_axis_controls(self) -> None:
+        enabled = not self.axis_auto.isChecked()
+        for widget in (self.axis_x_min, self.axis_x_max, self.axis_y_min, self.axis_y_max):
+            widget.setEnabled(enabled)
+
+    def state(self) -> DiffractionSettingsState:
+        return DiffractionSettingsState(
+            reference_enabled=self.reference_enabled.isChecked(),
+            reference_path=self.reference_path.text().strip(),
+            conv_layers=self.conv_layers.text().strip(),
+            conv_harmonics=self.conv_harmonics.text().strip(),
+            axis_auto=self.axis_auto.isChecked(),
+            axis_x_min=self.axis_x_min.value(),
+            axis_x_max=self.axis_x_max.value(),
+            axis_y_min=self.axis_y_min.value(),
+            axis_y_max=self.axis_y_max.value(),
+            popout_enabled=self.popout_enabled.isChecked(),
+        )
+
+
+class MainWindow(QMainWindow):
+    def __init__(self) -> None:
+        super().__init__()
+        self.language_code: LanguageCode = "zh"
+        self.theme_mode: str = "light"
+        self.font_family = str(
+            QApplication.instance().property("preferred_font_family") if QApplication.instance() else ""
+        ) or "Source Han Sans SC"
+        self.setWindowTitle(self.tt("app_title"))
+        self.resize(1580, 980)
+        self._thread: TaskThread | None = None
+        self._current_result: SimulationResult | None = None
+        self._current_convergence: list[ConvergenceEntry] = []
+        self._plot_windows: dict[str, ResultPlotWindow] = {}
+        self._task_started_at: float | None = None
+        self._last_task_elapsed: float = 0.0
+        self.diffraction_settings = DiffractionSettingsState()
+
+        icon_path = project_root() / "xiaowei" / "assets" / "xiaowei.ico"
+        if icon_path.exists():
+            self.setWindowIcon(QIcon(str(icon_path)))
+
+        self._build_ui()
+        self._build_menu_bar()
+        self._build_tool_bar()
+        self._apply_style()
+        self._apply_defaults()
+
+    def tt(self, key: str, **kwargs: object) -> str:
+        return t(self.language_code, key, **kwargs)
+
+    def _build_ui(self) -> None:
+        central = QWidget()
+        self.setCentralWidget(central)
+        root = QVBoxLayout(central)
+        root.setContentsMargins(16, 16, 16, 16)
+        root.setSpacing(14)
+
+        root.addWidget(self._build_header())
+
+        splitter = QSplitter(Qt.Orientation.Horizontal)
+        splitter.setChildrenCollapsible(False)
+        splitter.setHandleWidth(6)
+        splitter.addWidget(self._build_left_panel())
+        splitter.addWidget(self._build_right_panel())
+        splitter.setSizes([470, 1080])
+        root.addWidget(splitter, 1)
+
+        self.statusBar().showMessage(self.tt("status_ready"))
+
+    def _build_header(self) -> QWidget:
+        frame = QFrame()
+        frame.setObjectName("heroCard")
+        layout = QHBoxLayout(frame)
+        layout.setContentsMargins(24, 18, 24, 18)
+        layout.setSpacing(18)
+
+        text_layout = QVBoxLayout()
+        title = QLabel(self.tt("hero_title"))
+        title.setObjectName("heroTitle")
+        subtitle = QLabel(self.tt("hero_subtitle"))
+        subtitle.setObjectName("heroSubtitle")
+        subtitle.setWordWrap(True)
+        text_layout.addWidget(title)
+        text_layout.addWidget(subtitle)
+
+        badge = QLabel(self.tt("hero_badge"))
+        badge.setObjectName("heroBadge")
+        badge.setAlignment(Qt.AlignmentFlag.AlignCenter)
+
+        layout.addLayout(text_layout, 1)
+        layout.addWidget(badge)
+        return frame
+
+    def _build_menu_bar(self) -> None:
+        menu_bar = self.menuBar()
+        menu_bar.clear()
+
+        self.file_menu = menu_bar.addMenu(self.tt("menu_file"))
+        self.compute_menu = menu_bar.addMenu(self.tt("menu_compute"))
+        self.view_menu = menu_bar.addMenu(self.tt("menu_view"))
+        self.extensions_menu = menu_bar.addMenu(self.tt("menu_extensions"))
+        self.help_menu = menu_bar.addMenu(self.tt("menu_help"))
+        self.about_menu = menu_bar.addMenu(self.tt("menu_about"))
+
+        self.action_import_settings = QAction(self.tt("action_import_settings"), self)
+        self.action_export_settings = QAction(self.tt("action_export_settings"), self)
+        self.action_export_data = QAction(self.tt("action_export_data"), self)
+        self.action_export_plot = QAction(self.tt("action_export_plot"), self)
+        self.action_import_coating = QAction(self.tt("action_import_coating"), self)
+        self.action_import_substrate = QAction(self.tt("action_import_substrate"), self)
+        self.action_exit = QAction(self.tt("action_exit"), self)
+
+        self.action_run_menu = QAction(self.tt("action_run"), self)
+        self.action_conv_menu = QAction(self.tt("action_convergence"), self)
+        self.action_diff_settings = QAction(self.tt("action_diffraction_settings"), self)
+        self.action_blaze_geometry = QAction(self.tt("action_blaze_geometry"), self)
+        self.action_rayleigh = QAction(self.tt("action_rayleigh"), self)
+        self.action_popout_plot = QAction(self.tt("action_popout_plot"), self)
+
+        self.action_help = QAction(self.tt("action_help"), self)
+        self.action_about = QAction(self.tt("action_about"), self)
+        self.action_nn_opt = QAction(self.tt("action_nn_opt"), self)
+        self.action_plugin_api = QAction(self.tt("action_plugin_api"), self)
+
+        self.action_theme_light = QAction(self.tt("action_theme_light"), self, checkable=True)
+        self.action_theme_dark = QAction(self.tt("action_theme_dark"), self, checkable=True)
+        self.action_lang_zh = QAction(self.tt("action_lang_zh"), self, checkable=True)
+        self.action_lang_en = QAction(self.tt("action_lang_en"), self, checkable=True)
+
+        theme_group = QActionGroup(self)
+        theme_group.setExclusive(True)
+        theme_group.addAction(self.action_theme_light)
+        theme_group.addAction(self.action_theme_dark)
+        self.action_theme_light.setChecked(self.theme_mode == "light")
+        self.action_theme_dark.setChecked(self.theme_mode == "dark")
+
+        lang_group = QActionGroup(self)
+        lang_group.setExclusive(True)
+        lang_group.addAction(self.action_lang_zh)
+        lang_group.addAction(self.action_lang_en)
+        self.action_lang_zh.setChecked(self.language_code == "zh")
+        self.action_lang_en.setChecked(self.language_code == "en")
+
+        self.file_menu.addAction(self.action_import_settings)
+        self.file_menu.addAction(self.action_export_settings)
+        self.file_menu.addSeparator()
+        self.file_menu.addAction(self.action_export_data)
+        self.file_menu.addAction(self.action_export_plot)
+        self.file_menu.addSeparator()
+        self.file_menu.addAction(self.action_import_coating)
+        self.file_menu.addAction(self.action_import_substrate)
+        self.file_menu.addSeparator()
+        self.file_menu.addAction(self.action_exit)
+
+        self.compute_menu.addAction(self.action_run_menu)
+        self.compute_menu.addAction(self.action_conv_menu)
+        self.compute_menu.addAction(self.action_diff_settings)
+        self.compute_menu.addSeparator()
+        self.compute_menu.addAction(self.action_blaze_geometry)
+        self.compute_menu.addAction(self.action_rayleigh)
+
+        self.view_menu.addAction(self.action_popout_plot)
+        self.view_menu.addSeparator()
+        self.view_menu.addAction(self.action_theme_light)
+        self.view_menu.addAction(self.action_theme_dark)
+        self.view_menu.addSeparator()
+        self.view_menu.addAction(self.action_lang_zh)
+        self.view_menu.addAction(self.action_lang_en)
+
+        self.extensions_menu.addAction(self.action_nn_opt)
+        self.extensions_menu.addAction(self.action_plugin_api)
+
+        self.help_menu.addAction(self.action_help)
+        self.help_menu.addAction(self.action_about)
+        self.about_menu.addAction(self.action_about)
+
+        self.action_import_settings.triggered.connect(self.import_settings)
+        self.action_export_settings.triggered.connect(self.export_settings)
+        self.action_export_data.triggered.connect(self.export_simulation_data)
+        self.action_export_plot.triggered.connect(self.export_plot_image)
+        self.action_import_coating.triggered.connect(lambda: self.import_material_csv(True))
+        self.action_import_substrate.triggered.connect(lambda: self.import_material_csv(False))
+        self.action_exit.triggered.connect(self.close)
+        self.action_run_menu.triggered.connect(self.on_run_clicked)
+        self.action_conv_menu.triggered.connect(self.on_convergence_clicked)
+        self.action_diff_settings.triggered.connect(self.open_diffraction_settings_dialog)
+        self.action_blaze_geometry.triggered.connect(self.show_blaze_geometry)
+        self.action_rayleigh.triggered.connect(self.show_rayleigh_anomalies)
+        self.action_popout_plot.triggered.connect(self.open_current_plot_window)
+        self.action_help.triggered.connect(self.show_help_dialog)
+        self.action_about.triggered.connect(self.show_about_dialog)
+        self.action_nn_opt.triggered.connect(self.show_extension_placeholder)
+        self.action_plugin_api.triggered.connect(self.show_extension_placeholder)
+        self.action_theme_light.triggered.connect(lambda: self.switch_theme("light"))
+        self.action_theme_dark.triggered.connect(lambda: self.switch_theme("dark"))
+        self.action_lang_zh.triggered.connect(lambda: self.switch_language("zh"))
+        self.action_lang_en.triggered.connect(lambda: self.switch_language("en"))
+
+    def _build_tool_bar(self) -> None:
+        for toolbar in self.findChildren(QToolBar):
+            self.removeToolBar(toolbar)
+            toolbar.deleteLater()
+
+        toolbar = QToolBar("main_toolbar", self)
+        toolbar.setMovable(False)
+        toolbar.setFloatable(False)
+        toolbar.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextOnly)
+        self.addToolBar(Qt.ToolBarArea.TopToolBarArea, toolbar)
+
+        toolbar.addAction(self.action_run_menu)
+        toolbar.addAction(self.action_conv_menu)
+        toolbar.addSeparator()
+
+        toolbar.addWidget(QLabel(self.tt("toolbar_language")))
+        self.language_switch = QComboBox()
+        self.language_switch.addItem(self.tt("lang_zh"), "zh")
+        self.language_switch.addItem(self.tt("lang_en"), "en")
+        self.language_switch.setCurrentIndex(0 if self.language_code == "zh" else 1)
+        self.language_switch.currentIndexChanged.connect(
+            lambda: self.switch_language(self.language_switch.currentData())
+        )
+        toolbar.addWidget(self.language_switch)
+
+        toolbar.addSeparator()
+        toolbar.addWidget(QLabel(self.tt("toolbar_theme")))
+        self.theme_switch = QComboBox()
+        self.theme_switch.addItem(self.tt("theme_light"), "light")
+        self.theme_switch.addItem(self.tt("theme_dark"), "dark")
+        self.theme_switch.setCurrentIndex(0 if self.theme_mode == "light" else 1)
+        self.theme_switch.currentIndexChanged.connect(lambda: self.switch_theme(self.theme_switch.currentData()))
+        toolbar.addWidget(self.theme_switch)
+
+    def _build_left_panel(self) -> QWidget:
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        scroll.setFrameShape(QFrame.Shape.NoFrame)
+
+        container = QWidget()
+        scroll.setWidget(container)
+        layout = QVBoxLayout(container)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(12)
+
+        layout.addWidget(self._build_scan_card())
+        layout.addWidget(self._build_structure_card())
+        layout.addWidget(self._build_material_card())
+        layout.addWidget(self._build_solver_card())
+        layout.addWidget(self._build_action_card())
+        layout.addStretch(1)
+        return scroll
+
+    def _build_right_panel(self) -> QWidget:
+        container = QWidget()
+        layout = QVBoxLayout(container)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(12)
+
+        right_splitter = QSplitter(Qt.Orientation.Vertical)
+        right_splitter.setChildrenCollapsible(False)
+        right_splitter.setHandleWidth(6)
+
+        self.plot_card = self._card()
+        plot_layout = QVBoxLayout(self.plot_card)
+        plot_layout.setContentsMargins(18, 18, 18, 18)
+        plot_layout.setSpacing(10)
+        plot_layout.addWidget(self._section_title(self.tt("section_plot")))
+        self.plot_title = QLabel(self.tt("plot_target_curve"))
+        self.plot_title.setObjectName("plotTitle")
+        self.plot_title.setWordWrap(True)
+        plot_layout.addWidget(self.plot_title)
+        self.canvas = PlotCanvas()
+        self.canvas.font_family = self.font_family
+        self.canvas.theme_mode = self.theme_mode
+        self.canvas.style_axes()
+        self.plot_toolbar = NavigationToolbar2QT(self.canvas, self.plot_card)
+        self.plot_toolbar.setObjectName("plotToolbar")
+        plot_layout.addWidget(self.plot_toolbar)
+        plot_layout.addWidget(self.canvas, 1)
+        self.plot_card.setMinimumHeight(620)
+        right_splitter.addWidget(self.plot_card)
+
+        bottom_container = QWidget()
+        bottom_layout = QHBoxLayout()
+        bottom_layout.setSpacing(12)
+        bottom_container.setLayout(bottom_layout)
+
+        self.summary_card = self._card()
+        summary_layout = QVBoxLayout(self.summary_card)
+        summary_layout.setContentsMargins(18, 18, 18, 18)
+        summary_layout.setSpacing(12)
+        summary_layout.addWidget(self._section_title(self.tt("section_summary")))
+        self.summary_metrics = QLabel(self.tt("waiting_compute"))
+        self.summary_metrics.setObjectName("summaryMetrics")
+        self.summary_metrics.setWordWrap(True)
+        self.summary_text = QPlainTextEdit()
+        self.summary_text.setReadOnly(True)
+        summary_layout.addWidget(self.summary_metrics)
+        summary_layout.addWidget(self.summary_text, 1)
+        bottom_layout.addWidget(self.summary_card, 1)
+
+        self.log_card = self._card()
+        log_layout = QVBoxLayout(self.log_card)
+        log_layout.setContentsMargins(18, 18, 18, 18)
+        log_layout.setSpacing(12)
+        log_layout.addWidget(self._section_title(self.tt("section_log")))
+        self.log_text = QPlainTextEdit()
+        self.log_text.setReadOnly(True)
+        log_layout.addWidget(self.log_text, 1)
+        bottom_layout.addWidget(self.log_card, 1)
+
+        right_splitter.addWidget(bottom_container)
+        right_splitter.setStretchFactor(0, 3)
+        right_splitter.setStretchFactor(1, 1)
+        right_splitter.setSizes([720, 280])
+        layout.addWidget(right_splitter, 1)
+        return container
+
+    def _build_scan_card(self) -> QWidget:
+        card, layout = self._collapsible_card(self.tt("section_scan"))
+
+        form = self._form_layout()
+        self.lambda_start = self._double_spin(0.9, 0.05, 50.0, 4)
+        self.lambda_stop = self._double_spin(2.0, 0.05, 50.0, 4)
+        self.lambda_points = self._int_spin(101, 2, 5000)
+        self.theta_i = self._double_spin(15.0, -89.0, 89.0, 3)
+        form.addRow(self.tt("label_lambda_start"), self.lambda_start)
+        form.addRow(self.tt("label_lambda_stop"), self.lambda_stop)
+        form.addRow(self.tt("label_lambda_points"), self.lambda_points)
+        form.addRow(self.tt("label_theta_i"), self.theta_i)
+
+        layout.addLayout(form)
+        return card
+
+    def _build_structure_card(self) -> QWidget:
+        card, layout = self._collapsible_card(self.tt("section_structure"))
+
+        self.structure_common_form = self._form_layout()
+        self.structure_type = QComboBox()
+        for key, value in STRUCTURE_ITEMS:
+            self.structure_type.addItem(self.tt(key), value)
+        self.lambda_c = self._double_spin(1.1, 0.05, 50.0, 4)
+        self.line_density = self._double_spin(300.0, 1.0, 10000.0, 3)
+        self.blaze_order = self._int_spin(-1, -50, 50)
+        self.n_superstrate = self._double_spin(1.0, 1.0, 6.0, 5)
+        self.polarization = QComboBox()
+        for key, value in POLARIZATION_ITEMS:
+            self.polarization.addItem(self.tt(key), value)
+
+        self.structure_common_form.addRow(self.tt("label_structure_type"), self.structure_type)
+        self.structure_common_form.addRow(self.tt("label_line_density"), self.line_density)
+        self.structure_common_form.addRow(self.tt("label_target_order"), self.blaze_order)
+        self.structure_common_form.addRow(self.tt("label_n_superstrate"), self.n_superstrate)
+        self.structure_common_form.addRow(self.tt("label_polarization"), self.polarization)
+        self.structure_common_form.addRow(self.tt("label_lambda_c"), self.lambda_c)
+
+        self.structure_detail_form = self._form_layout()
+        self.duty_cycle = self._double_spin(0.50, 0.0, 1.0, 4, step=0.02)
+        self.feature_thickness = self._double_spin(0.20, 0.0, 20.0, 4)
+        self.waveguide_thickness = self._double_spin(0.10, 0.0, 20.0, 4)
+        self.spacer_thickness = self._double_spin(0.10, 0.0, 20.0, 4)
+        self.cap_thickness = self._double_spin(0.00, 0.0, 20.0, 4)
+
+        self.structure_detail_form.addRow(self.tt("label_duty_cycle"), self.duty_cycle)
+        self.structure_detail_form.addRow(self.tt("label_feature_thickness"), self.feature_thickness)
+        self.structure_detail_form.addRow(self.tt("label_waveguide_thickness"), self.waveguide_thickness)
+        self.structure_detail_form.addRow(self.tt("label_spacer_thickness"), self.spacer_thickness)
+        self.structure_detail_form.addRow(self.tt("label_cap_thickness"), self.cap_thickness)
+
+        self.structure_note = QLabel()
+        self.structure_note.setWordWrap(True)
+        self.structure_note.setObjectName("softNote")
+
+        self.structure_type.currentIndexChanged.connect(self._sync_structure_controls)
+
+        layout.addLayout(self.structure_common_form)
+        layout.addLayout(self.structure_detail_form)
+        layout.addWidget(self.structure_note)
+        return card
+
+    def _build_material_card(self) -> QWidget:
+        card, layout = self._collapsible_card(self.tt("section_material"))
+        layout.addWidget(self._build_material_group(self.tt("material_group_coating"), coating=True))
+        layout.addWidget(self._build_material_group(self.tt("material_group_substrate"), coating=False))
+        return card
+
+    def _build_material_group(self, title: str, coating: bool) -> QWidget:
+        frame = QFrame()
+        frame.setObjectName("subCard")
+        layout = QGridLayout(frame)
+        layout.setContentsMargins(14, 14, 14, 14)
+        layout.setHorizontalSpacing(10)
+        layout.setVerticalSpacing(10)
+
+        title_label = QLabel(title)
+        title_label.setObjectName("subCardTitle")
+        layout.addWidget(title_label, 0, 0, 1, 4)
+
+        mode = QComboBox()
+        for key, value in MATERIAL_MODE_ITEMS:
+            mode.addItem(self.tt(key), value)
+        builtin = QComboBox()
+        builtin.addItems(BUILTIN_MATERIALS)
+        csv_edit = QLineEdit()
+        browse_btn = QPushButton(self.tt("btn_browse"))
+        n_value = self._double_spin(1.44 if coating else 1.50, 0.0, 50.0, 5)
+        k_value = self._double_spin(16.0 if coating else 0.0, 0.0, 50.0, 5)
+
+        layout.addWidget(QLabel(self.tt("label_input_mode")), 1, 0)
+        layout.addWidget(mode, 1, 1, 1, 3)
+        layout.addWidget(QLabel(self.tt("label_builtin_material")), 2, 0)
+        layout.addWidget(builtin, 2, 1, 1, 3)
+        layout.addWidget(QLabel(self.tt("label_csv_path")), 3, 0)
+        layout.addWidget(csv_edit, 3, 1, 1, 2)
+        layout.addWidget(browse_btn, 3, 3)
+        layout.addWidget(QLabel("n"), 4, 0)
+        layout.addWidget(n_value, 4, 1)
+        layout.addWidget(QLabel("k"), 4, 2)
+        layout.addWidget(k_value, 4, 3)
+
+        if coating:
+            self.coating_thickness = self._double_spin(0.10, 0.0, 20.0, 4)
+            self.coating_thickness_label = QLabel(self.tt("label_coating_thickness"))
+            layout.addWidget(self.coating_thickness_label, 5, 0)
+            layout.addWidget(self.coating_thickness, 5, 1, 1, 3)
+
+            self.coating_mode = mode
+            self.coating_builtin = builtin
+            self.coating_csv = csv_edit
+            self.coating_browse = browse_btn
+            self.coating_n = n_value
+            self.coating_k = k_value
+            self.coating_mode.currentIndexChanged.connect(lambda: self._sync_material_controls(True))
+            self.coating_browse.clicked.connect(lambda: self._browse_csv(self.coating_csv))
+        else:
+            self.substrate_mode = mode
+            self.substrate_builtin = builtin
+            self.substrate_csv = csv_edit
+            self.substrate_browse = browse_btn
+            self.substrate_n = n_value
+            self.substrate_k = k_value
+            self.substrate_mode.currentIndexChanged.connect(lambda: self._sync_material_controls(False))
+            self.substrate_browse.clicked.connect(lambda: self._browse_csv(self.substrate_csv))
+        return frame
+
+    def _build_solver_card(self) -> QWidget:
+        card, layout = self._collapsible_card(self.tt("section_solver"))
+
+        self.solver_form = self._form_layout()
+        self.n_layers = self._int_spin(60, 1, 600)
+        self.n_harmonics = self._int_spin(51, 1, 401)
+        self.geometry_samples = self._int_spin(2048, 128, 65536, step=128)
+        self.use_parallel = QCheckBox(self.tt("parallel_checkbox"))
+        self.max_workers = self._int_spin(0, 0, 128)
+        self.max_workers.setSpecialValueText(self.tt("status_auto"))
+        self.use_parallel.stateChanged.connect(self._sync_parallel_controls)
+
+        self.solver_form.addRow(self.tt("label_n_layers"), self.n_layers)
+        self.solver_form.addRow(self.tt("label_n_harmonics"), self.n_harmonics)
+        self.solver_form.addRow(self.tt("label_geometry_samples"), self.geometry_samples)
+        self.solver_form.addRow(self.tt("label_parallel"), self.use_parallel)
+        self.solver_form.addRow(self.tt("label_max_workers"), self.max_workers)
+
+        self.parallel_note = QLabel(self.tt("parallel_note"))
+        self.parallel_note.setObjectName("softNote")
+        self.parallel_note.setWordWrap(True)
+
+        layout.addLayout(self.solver_form)
+        layout.addWidget(self.parallel_note)
+        return card
+
+    def _build_action_card(self) -> QWidget:
+        card, layout = self._collapsible_card(self.tt("section_run"))
+
+        row = QHBoxLayout()
+        self.run_button = QPushButton(self.tt("btn_run"))
+        self.conv_button = QPushButton(self.tt("btn_convergence"))
+        self.reset_button = QPushButton(self.tt("btn_reset"))
+        row.addWidget(self.run_button)
+        row.addWidget(self.conv_button)
+        row.addWidget(self.reset_button)
+
+        settings_row = QHBoxLayout()
+        self.diff_settings_button = QPushButton(self.tt("btn_diffraction_settings"))
+        self.popout_plot_button = QPushButton(self.tt("btn_popout_plot"))
+        settings_row.addWidget(self.diff_settings_button)
+        settings_row.addWidget(self.popout_plot_button)
+
+        self.run_button.clicked.connect(self.on_run_clicked)
+        self.conv_button.clicked.connect(self.on_convergence_clicked)
+        self.reset_button.clicked.connect(self._apply_defaults)
+        self.diff_settings_button.clicked.connect(self.open_diffraction_settings_dialog)
+        self.popout_plot_button.clicked.connect(self.open_current_plot_window)
+
+        layout.addLayout(row)
+        layout.addLayout(settings_row)
+        return card
+
+    def _card(self) -> QFrame:
+        frame = QFrame()
+        frame.setObjectName("card")
+        return frame
+
+    def _collapsible_card(self, title: str, collapsed: bool = False) -> tuple[QFrame, QVBoxLayout]:
+        card = self._card()
+        outer = QVBoxLayout(card)
+        outer.setContentsMargins(18, 18, 18, 18)
+        outer.setSpacing(12)
+
+        header = QHBoxLayout()
+        title_label = self._section_title(title)
+        toggle = QPushButton(self.tt("btn_fold"))
+        toggle.setObjectName("foldButton")
+        toggle.setCheckable(True)
+        toggle.setChecked(collapsed)
+
+        body = QWidget()
+        body_layout = QVBoxLayout(body)
+        body_layout.setContentsMargins(0, 0, 0, 0)
+        body_layout.setSpacing(12)
+
+        header.addWidget(title_label)
+        header.addStretch(1)
+        header.addWidget(toggle)
+        outer.addLayout(header)
+        outer.addWidget(body)
+
+        self._set_card_collapsed(body, toggle, collapsed)
+        toggle.toggled.connect(lambda checked, w=body, b=toggle: self._set_card_collapsed(w, b, checked))
+        return card, body_layout
+
+    def _section_title(self, title: str) -> QLabel:
+        label = QLabel(title)
+        label.setObjectName("cardTitle")
+        return label
+
+    def _set_card_collapsed(self, body: QWidget, button: QPushButton, collapsed: bool) -> None:
+        body.setVisible(not collapsed)
+        button.setText(self.tt("btn_unfold") if collapsed else self.tt("btn_fold"))
+
+    def _set_form_row_visible(self, form: QFormLayout, field: QWidget, visible: bool) -> None:
+        label = form.labelForField(field)
+        if label is not None:
+            label.setVisible(visible)
+        field.setVisible(visible)
+
+    def _form_layout(self) -> QFormLayout:
+        form = QFormLayout()
+        form.setSpacing(12)
+        form.setFieldGrowthPolicy(QFormLayout.FieldGrowthPolicy.AllNonFixedFieldsGrow)
+        form.setRowWrapPolicy(QFormLayout.RowWrapPolicy.WrapLongRows)
+        return form
+
+    def _double_spin(
+        self,
+        value: float,
+        min_value: float,
+        max_value: float,
+        decimals: int,
+        step: float = 0.1,
+    ) -> QDoubleSpinBox:
+        widget = QDoubleSpinBox()
+        widget.setRange(min_value, max_value)
+        widget.setDecimals(decimals)
+        widget.setSingleStep(step)
+        widget.setValue(value)
+        widget.setButtonSymbols(QSpinBox.ButtonSymbols.NoButtons)
+        return widget
+
+    def _int_spin(self, value: int, min_value: int, max_value: int, step: int = 1) -> QSpinBox:
+        widget = QSpinBox()
+        widget.setRange(min_value, max_value)
+        widget.setSingleStep(step)
+        widget.setValue(value)
+        widget.setButtonSymbols(QSpinBox.ButtonSymbols.NoButtons)
+        return widget
+
+    def _apply_defaults(self) -> None:
+        self.lambda_start.setValue(0.9)
+        self.lambda_stop.setValue(2.0)
+        self.lambda_points.setValue(101)
+        self.theta_i.setValue(15.0)
+
+        self._set_combo_data(self.structure_type, "blazed_grating")
+        self.lambda_c.setValue(1.1)
+        self.line_density.setValue(300.0)
+        self.blaze_order.setValue(-1)
+        self.n_superstrate.setValue(1.0)
+        self._set_combo_data(self.polarization, "Unpolarized")
+
+        self.duty_cycle.setValue(0.50)
+        self.feature_thickness.setValue(0.20)
+        self.waveguide_thickness.setValue(0.10)
+        self.spacer_thickness.setValue(0.10)
+        self.cap_thickness.setValue(0.00)
+
+        self._set_combo_data(self.coating_mode, "builtin")
+        self._set_combo_contains(self.coating_builtin, "Al")
+        self.coating_csv.setText("")
+        self.coating_n.setValue(1.44)
+        self.coating_k.setValue(16.0)
+        self.coating_thickness.setValue(0.10)
+
+        self._set_combo_data(self.substrate_mode, "builtin")
+        self._set_combo_contains(self.substrate_builtin, "BK7")
+        self.substrate_csv.setText("")
+        self.substrate_n.setValue(1.50)
+        self.substrate_k.setValue(0.0)
+
+        self.n_layers.setValue(60)
+        self.n_harmonics.setValue(51)
+        self.geometry_samples.setValue(2048)
+        self.use_parallel.setChecked(True)
+        self.max_workers.setValue(0)
+        self.max_workers.setSpecialValueText(self.tt("status_auto"))
+        self.diffraction_settings = DiffractionSettingsState(
+            reference_enabled=False,
+            reference_path="",
+            conv_layers="60, 80, 100",
+            conv_harmonics="51, 75, 101",
+            axis_auto=True,
+            axis_x_min=self.lambda_start.value(),
+            axis_x_max=self.lambda_stop.value(),
+            axis_y_min=0.0,
+            axis_y_max=100.0,
+            popout_enabled=False,
+        )
+        self._last_task_elapsed = 0.0
+
+        self._sync_material_controls(True)
+        self._sync_material_controls(False)
+        self._sync_structure_controls()
+        self._sync_parallel_controls()
+
+        self.plot_title.setText(self.tt("plot_target_curve"))
+        self.summary_metrics.setText(self.tt("waiting_compute"))
+        self.summary_text.setPlainText(self.tt("summary_placeholder"))
+        self.log_text.setPlainText(self.tt("log_reset"))
+        self.canvas.style_axes()
+        self._apply_placeholder_axis_labels(self.canvas)
+        self.canvas.draw_idle()
+        self.setWindowTitle(self.tt("app_title"))
+
+    def _apply_style(self) -> None:
+        app = QApplication.instance()
+        if app is not None:
+            app.setFont(QFont(self.font_family, 10))
+
+        if self.theme_mode == "dark":
+            stylesheet = """
+            QWidget {
+                background: #0F172A;
+                color: #E5E7EB;
+                font-family: "__FONT__";
+            }
+            QFrame#heroCard {
+                border-radius: 24px;
+                background: qlineargradient(x1:0, y1:0, x2:1, y2:1, stop:0 #111827, stop:1 #172554);
+                border: 1px solid #334155;
+            }
+            QLabel#heroTitle { font-size: 30px; font-weight: 700; }
+            QLabel#heroSubtitle { font-size: 13px; color: #CBD5E1; }
+            QLabel#heroBadge {
+                min-width: 152px; padding: 14px 18px; border-radius: 18px;
+                background: rgba(15,23,42,0.75); color: #93C5FD; font-weight: 700;
+            }
+            QFrame#card, QFrame#subCard {
+                background: #111827; border-radius: 22px; border: 1px solid #334155;
+            }
+            QLabel#cardTitle { font-size: 15px; font-weight: 700; color: #F8FAFC; padding-bottom: 4px; }
+            QPushButton#foldButton { min-width: 68px; padding: 6px 12px; border-radius: 12px; background: #1E293B; color: #BFDBFE; }
+            QLabel#plotTitle { font-size: 16px; font-weight: 700; color: #93C5FD; }
+            QLabel#summaryMetrics { font-size: 13px; font-weight: 600; color: #93C5FD; }
+            QLabel#subCardTitle { font-size: 13px; font-weight: 700; color: #93C5FD; }
+            QLabel#softNote { color: #94A3B8; line-height: 1.5; }
+            QLineEdit, QComboBox, QSpinBox, QDoubleSpinBox, QPlainTextEdit {
+                border: 1px solid #334155; border-radius: 14px; padding: 9px 12px; background: #0F172A; color: #E5E7EB;
+            }
+            QPushButton {
+                border: none; border-radius: 16px; padding: 10px 16px; background: #1D4ED8; color: #EFF6FF; font-weight: 700;
+            }
+            QPushButton:hover { background: #2563EB; }
+            QPushButton:pressed { background: #1E40AF; }
+            QLineEdit:disabled, QComboBox:disabled, QSpinBox:disabled, QDoubleSpinBox:disabled, QPlainTextEdit:disabled {
+                color: #64748B; background: #0B1220; border-color: #1E293B;
+            }
+            QCheckBox { spacing: 8px; }
+            QCheckBox::indicator { width: 18px; height: 18px; }
+            QMenuBar, QMenu, QToolBar { background: #0F172A; color: #E5E7EB; }
+            QToolButton { color: #E5E7EB; }
+            QScrollArea { border: none; }
+            """
+        else:
+            stylesheet = """
+            QWidget {
+                background: #F5F7FB;
+                color: #182230;
+                font-family: "__FONT__";
+            }
+            QFrame#heroCard {
+                border-radius: 24px;
+                background: qlineargradient(x1:0, y1:0, x2:1, y2:1, stop:0 #FFFFFF, stop:1 #EEF4FF);
+                border: 1px solid #E1E8F5;
+            }
+            QLabel#heroTitle { font-size: 30px; font-weight: 700; }
+            QLabel#heroSubtitle { font-size: 13px; color: #667085; }
+            QLabel#heroBadge {
+                min-width: 152px;
+                padding: 14px 18px;
+                border-radius: 18px;
+                background: rgba(255,255,255,0.88);
+                color: #3557D4;
+                font-weight: 700;
+            }
+            QFrame#card, QFrame#subCard {
+                background: white;
+                border-radius: 22px;
+                border: 1px solid #E7ECF4;
+            }
+            QLabel#cardTitle {
+                font-size: 15px;
+                font-weight: 700;
+                color: #182230;
+                padding-bottom: 4px;
+            }
+            QPushButton#foldButton {
+                min-width: 68px;
+                padding: 6px 12px;
+                border-radius: 12px;
+                background: #F3F7FF;
+                color: #3557D4;
+            }
+            QLabel#plotTitle { font-size: 16px; font-weight: 700; color: #3557D4; }
+            QLabel#summaryMetrics { font-size: 13px; font-weight: 600; color: #3557D4; }
+            QLabel#subCardTitle { font-size: 13px; font-weight: 700; color: #3557D4; }
+            QLabel#softNote { color: #667085; line-height: 1.5; }
+            QLineEdit, QComboBox, QSpinBox, QDoubleSpinBox, QPlainTextEdit {
+                border: 1px solid #D7E0EE;
+                border-radius: 14px;
+                padding: 9px 12px;
+                background: #FBFDFF;
+            }
+            QPushButton {
+                border: none;
+                border-radius: 16px;
+                padding: 10px 16px;
+                background: #EAF0FF;
+                color: #3557D4;
+                font-weight: 700;
+            }
+            QPushButton:hover { background: #DCE7FF; }
+            QPushButton:pressed { background: #C8D8FF; }
+            QLineEdit:disabled, QComboBox:disabled, QSpinBox:disabled, QDoubleSpinBox:disabled, QPlainTextEdit:disabled {
+                color: #98A2B3;
+                background: #F2F4F7;
+                border-color: #E4E7EC;
+            }
+            QCheckBox { spacing: 8px; }
+            QCheckBox::indicator { width: 18px; height: 18px; }
+            QMenuBar, QMenu, QToolBar { background: #FFFFFF; color: #182230; }
+            QToolButton { color: #182230; }
+            QScrollArea { border: none; }
+            """
+        self.setStyleSheet(stylesheet.replace("__FONT__", self.font_family))
+        if hasattr(self, "canvas"):
+            self.canvas.font_family = self.font_family
+            self.canvas.theme_mode = self.theme_mode
+
+    def _set_combo_data(self, combo: QComboBox, value: object) -> None:
+        for index in range(combo.count()):
+            if combo.itemData(index) == value:
+                combo.setCurrentIndex(index)
+                return
+
+    def _set_combo_contains(self, combo: QComboBox, keyword: str) -> None:
+        keyword_lower = keyword.lower()
+        for index in range(combo.count()):
+            if keyword_lower in combo.itemText(index).lower():
+                combo.setCurrentIndex(index)
+                return
+
+    def _browse_csv(self, target_edit: QLineEdit) -> None:
+        file_path, _ = QFileDialog.getOpenFileName(
+            self,
+            self.tt("file_dialog_import_material"),
+            str(project_root()),
+            "CSV Files (*.csv)",
+        )
+        if file_path:
+            target_edit.setText(file_path)
+
+    def _browse_xlsx(self, target_edit: QLineEdit) -> None:
+        file_path, _ = QFileDialog.getOpenFileName(
+            self,
+            self.tt("file_dialog_choose_reference"),
+            str(project_root()),
+            "Excel Files (*.xlsx)",
+        )
+        if file_path:
+            target_edit.setText(file_path)
+
+    def _sync_material_controls(self, coating: bool) -> None:
+        if coating:
+            mode = self.coating_mode.currentData()
+            builtin, csv_edit, browse, n_value, k_value = (
+                self.coating_builtin,
+                self.coating_csv,
+                self.coating_browse,
+                self.coating_n,
+                self.coating_k,
+            )
+        else:
+            mode = self.substrate_mode.currentData()
+            builtin, csv_edit, browse, n_value, k_value = (
+                self.substrate_builtin,
+                self.substrate_csv,
+                self.substrate_browse,
+                self.substrate_n,
+                self.substrate_k,
+            )
+
+        builtin.setEnabled(mode == "builtin")
+        csv_edit.setEnabled(mode == "csv")
+        browse.setEnabled(mode == "csv")
+        n_value.setEnabled(mode == "custom")
+        k_value.setEnabled(mode == "custom")
+
+    def _sync_structure_controls(self) -> None:
+        structure_type = self.structure_type.currentData()
+        is_blazed = structure_type == "blazed_grating"
+        is_gmr = structure_type == "gmr_filter"
+        is_wire = structure_type == "metal_wire_grid"
+        is_meta = structure_type == "metasurface_1d"
+
+        self._set_form_row_visible(self.structure_common_form, self.lambda_c, is_blazed)
+        self._set_form_row_visible(self.structure_detail_form, self.duty_cycle, not is_blazed)
+        self._set_form_row_visible(self.structure_detail_form, self.feature_thickness, not is_blazed)
+        self._set_form_row_visible(self.structure_detail_form, self.waveguide_thickness, is_gmr)
+        self._set_form_row_visible(self.structure_detail_form, self.spacer_thickness, is_meta)
+        self._set_form_row_visible(self.structure_detail_form, self.cap_thickness, is_gmr or is_wire or is_meta)
+        self.coating_thickness_label.setVisible(is_blazed)
+        self.coating_thickness.setVisible(is_blazed)
+        self._set_form_row_visible(self.solver_form, self.geometry_samples, is_blazed)
+        note_key = {
+            "blazed_grating": "note_blazed",
+            "gmr_filter": "note_gmr",
+            "metal_wire_grid": "note_wire",
+            "metasurface_1d": "note_meta",
+        }[structure_type]
+        self.structure_note.setText(self.tt(note_key))
+        self._update_compute_actions()
+
+    def _sync_parallel_controls(self) -> None:
+        enabled = self.use_parallel.isChecked()
+        self.max_workers.setEnabled(enabled)
+
+    def open_diffraction_settings_dialog(self) -> None:
+        dialog = DiffractionSettingsDialog(self.language_code, self.diffraction_settings, self)
+        if dialog.exec() != QDialog.DialogCode.Accepted:
+            return
+        self.diffraction_settings = dialog.state()
+        if self._current_convergence:
+            self.plot_convergence(self._current_convergence, self.collect_params())
+            self.update_convergence_summary(self._current_convergence, self.collect_params())
+        elif self._current_result is not None:
+            self.plot_result(self._current_result, self.collect_params())
+            self.update_summary(self._current_result, self.collect_params())
+
+    def open_current_plot_window(self) -> None:
+        if self._current_convergence:
+            params = self.collect_params()
+            window = self._ensure_plot_window("current", self.plot_title.text())
+            self.plot_convergence(self._current_convergence, params, canvas=window.canvas, sync_popout=False)
+            window.show()
+            window.raise_()
+            window.activateWindow()
+            return
+        if self._current_result is not None:
+            params = self.collect_params()
+            window = self._ensure_plot_window("current", self.plot_title.text())
+            self.plot_result(self._current_result, params, canvas=window.canvas, sync_popout=False)
+            window.show()
+            window.raise_()
+            window.activateWindow()
+            return
+        QMessageBox.information(self, self.tt("section_plot"), self.tt("message_no_plot"))
+
+    def _ensure_plot_window(self, plot_key: str, title: str) -> ResultPlotWindow:
+        window = self._plot_windows.get(plot_key)
+        if window is None:
+            window = ResultPlotWindow(title, self.font_family, self.theme_mode, self)
+            self._plot_windows[plot_key] = window
+        window.sync_style(title, self.font_family, self.theme_mode)
+        return window
+
+    def _sync_popout_window(self) -> None:
+        if not self.diffraction_settings.popout_enabled:
+            return
+        self.open_current_plot_window()
+
+    def _refresh_open_plot_windows(self) -> None:
+        window = self._plot_windows.get("current")
+        if window is None or not window.isVisible():
+            return
+        self.open_current_plot_window()
+
+    def _compute_default_axis_limits(
+        self,
+        lambda_values: np.ndarray,
+        all_y: np.ndarray,
+    ) -> tuple[float, float, float, float]:
+        x_min = float(lambda_values[0])
+        x_max = float(lambda_values[-1])
+        if all_y.size:
+            low = float(np.nanmin(all_y))
+            high = float(np.nanmax(all_y))
+            span = max(2.0, high - low)
+            y_min = max(0.0, low - 0.12 * span)
+            y_max = min(100.0, high + 0.12 * span)
+        else:
+            y_min = 0.0
+            y_max = 100.0
+        if y_max <= y_min:
+            y_min, y_max = 0.0, 100.0
+        return x_min, x_max, y_min, y_max
+
+    def _apply_placeholder_axis_labels(self, canvas: PlotCanvas) -> None:
+        canvas.ax.set_xlabel(self.tt("axis_wavelength"), labelpad=12)
+        canvas.ax.set_ylabel(self.tt("plot_ylabel_placeholder"), labelpad=14)
+        canvas.ax.xaxis.label.set_fontfamily(self.font_family)
+        canvas.ax.yaxis.label.set_fontfamily(self.font_family)
+        canvas.figure.subplots_adjust(left=0.15, right=0.985, bottom=0.24, top=0.95)
+
+    def _update_compute_actions(self) -> None:
+        is_blazed = self.structure_type.currentData() == "blazed_grating"
+        if hasattr(self, "action_blaze_geometry"):
+            self.action_blaze_geometry.setEnabled(is_blazed)
+            self.action_rayleigh.setEnabled(is_blazed)
+        if hasattr(self, "action_popout_plot"):
+            has_plot = self._current_result is not None or bool(self._current_convergence)
+            self.action_popout_plot.setEnabled(has_plot)
+        if hasattr(self, "popout_plot_button"):
+            has_plot = self._current_result is not None or bool(self._current_convergence)
+            self.popout_plot_button.setEnabled(has_plot)
+
+    def _apply_params(self, params: SimulationParams) -> None:
+        self.lambda_start.setValue(params.lambda_start)
+        self.lambda_stop.setValue(params.lambda_stop)
+        self.lambda_points.setValue(params.lambda_points)
+        self.theta_i.setValue(params.theta_i_deg)
+        self._set_combo_data(self.structure_type, params.structure_type)
+        self.lambda_c.setValue(params.lambda_c)
+        self.line_density.setValue(params.line_density)
+        self.blaze_order.setValue(params.blaze_order)
+        self.n_superstrate.setValue(params.n_superstrate)
+        self._set_combo_data(self.polarization, params.polarization)
+        self.duty_cycle.setValue(params.duty_cycle)
+        self.feature_thickness.setValue(params.feature_thickness)
+        self.waveguide_thickness.setValue(params.waveguide_thickness)
+        self.spacer_thickness.setValue(params.spacer_thickness)
+        self.cap_thickness.setValue(params.cap_thickness)
+        self._apply_material_spec(True, params.coating)
+        self._apply_material_spec(False, params.substrate)
+        self.coating_thickness.setValue(params.coating_thickness)
+        self.n_layers.setValue(params.n_layers)
+        self.n_harmonics.setValue(params.n_harmonics)
+        self.geometry_samples.setValue(params.geometry_samples)
+        self.use_parallel.setChecked(params.use_parallel)
+        self.max_workers.setValue(params.max_workers)
+        self.max_workers.setSpecialValueText(self.tt("status_auto"))
+        self.diffraction_settings.reference_enabled = bool(params.reference_path)
+        self.diffraction_settings.reference_path = params.reference_path
+        self._sync_material_controls(True)
+        self._sync_material_controls(False)
+        self._sync_structure_controls()
+        self._sync_parallel_controls()
+
+    def _apply_material_spec(self, coating: bool, spec: MaterialSpec) -> None:
+        if coating:
+            mode_combo = self.coating_mode
+            builtin_combo = self.coating_builtin
+            csv_edit = self.coating_csv
+            n_value = self.coating_n
+            k_value = self.coating_k
+        else:
+            mode_combo = self.substrate_mode
+            builtin_combo = self.substrate_builtin
+            csv_edit = self.substrate_csv
+            n_value = self.substrate_n
+            k_value = self.substrate_k
+
+        self._set_combo_data(mode_combo, spec.mode)
+        if spec.mode == "builtin" and spec.builtin_name:
+            self._set_combo_contains(builtin_combo, spec.builtin_name)
+        csv_edit.setText(spec.csv_path)
+        n_value.setValue(spec.n_value)
+        k_value.setValue(spec.k_value)
+
+    def switch_language(self, language: str) -> None:
+        if language not in ("zh", "en") or language == self.language_code:
+            return
+        self.language_code = language
+        self._rebuild_interface()
+
+    def switch_theme(self, theme: str) -> None:
+        if theme not in ("light", "dark") or theme == self.theme_mode:
+            return
+        self.theme_mode = theme
+        self._rebuild_interface()
+
+    def _rebuild_interface(self) -> None:
+        params = None
+        if hasattr(self, "structure_type"):
+            try:
+                params = self.collect_params()
+            except Exception:
+                params = None
+        current_result = self._current_result
+        current_convergence = self._current_convergence
+        current_log = self.log_text.toPlainText() if hasattr(self, "log_text") else ""
+        current_diff_settings = self.diffraction_settings
+        current_elapsed = self._last_task_elapsed
+
+        old = self.takeCentralWidget()
+        if old is not None:
+            old.deleteLater()
+
+        self._build_ui()
+        self._build_menu_bar()
+        self._build_tool_bar()
+        self._apply_style()
+        self.setWindowTitle(self.tt("app_title"))
+        self.diffraction_settings = current_diff_settings
+        self._last_task_elapsed = current_elapsed
+        if params is None:
+            self._apply_defaults()
+        else:
+            self._apply_params(params)
+        if current_log:
+            self.log_text.setPlainText(current_log)
+
+        self._current_result = current_result
+        self._current_convergence = current_convergence
+        if current_convergence:
+            self.plot_title.setText(
+                self.tt("plot_title_conv", structure=self.tt(structure_label(params.structure_type if params else "blazed_grating")))
+            )
+            self.plot_convergence(current_convergence, params if params is not None else self.collect_params())
+            self.update_convergence_summary(current_convergence, params if params is not None else self.collect_params())
+        elif current_result is not None:
+            active_params = params if params is not None else self.collect_params()
+            self.plot_title.setText(
+                self.tt("plot_title_structure", structure=self.tt(structure_label(current_result.structure_type)))
+            )
+            self.plot_result(current_result, active_params)
+            self.update_summary(current_result, active_params)
+        self._refresh_open_plot_windows()
+
+    def import_settings(self) -> None:
+        file_path, _ = QFileDialog.getOpenFileName(
+            self,
+            self.tt("file_dialog_import_settings"),
+            str(project_root()),
+            "JSON Files (*.json)",
+        )
+        if not file_path:
+            return
+        with open(file_path, "r", encoding="utf-8") as handle:
+            payload = json.load(handle)
+        ui_payload = payload.pop("_ui", {})
+        params = SimulationParams(
+            **{
+                **payload,
+                "coating": MaterialSpec(**payload["coating"]),
+                "substrate": MaterialSpec(**payload["substrate"]),
+            }
+        )
+        if "diffraction" in ui_payload:
+            self.diffraction_settings = DiffractionSettingsState(**ui_payload["diffraction"])
+        self._apply_params(params)
+
+    def export_settings(self) -> None:
+        file_path, _ = QFileDialog.getSaveFileName(
+            self,
+            self.tt("file_dialog_export_settings"),
+            str(project_root() / "xiaowei_settings.json"),
+            "JSON Files (*.json)",
+        )
+        if not file_path:
+            return
+        payload = asdict(self.collect_params())
+        payload["_ui"] = {"diffraction": asdict(self.diffraction_settings)}
+        with open(file_path, "w", encoding="utf-8") as handle:
+            json.dump(payload, handle, ensure_ascii=False, indent=2)
+        self.statusBar().showMessage(self.tt("message_saved", path=file_path))
+
+    def export_simulation_data(self) -> None:
+        if self._current_result is None:
+            QMessageBox.information(self, self.tt("menu_file"), self.tt("message_no_result"))
+            return
+        file_path, _ = QFileDialog.getSaveFileName(
+            self,
+            self.tt("file_dialog_export_data"),
+            str(project_root() / "simulation_result.csv"),
+            "CSV Files (*.csv)",
+        )
+        if not file_path:
+            return
+        result = self._current_result
+        with open(file_path, "w", encoding="utf-8-sig", newline="") as handle:
+            writer = csv.writer(handle)
+            header = [
+                "lambda_um",
+                "eta_main",
+                "total_reflectance",
+                "bottom_flux",
+                "absorption_loss",
+                "passivity_excess",
+            ]
+            header.extend([f"order_{int(order)}" for order in result.orders])
+            writer.writerow(header)
+            for index, lambda_value in enumerate(result.lambda_values):
+                row = [
+                    float(lambda_value),
+                    float(result.eta_main[index]),
+                    float(result.total_reflectance[index]),
+                    float(result.bottom_flux[index]),
+                    float(result.absorption_loss[index]),
+                    float(result.passivity_excess[index]),
+                ]
+                row.extend(float(value) for value in result.efficiency_orders[:, index])
+                writer.writerow(row)
+        self.statusBar().showMessage(self.tt("message_saved", path=file_path))
+
+    def export_plot_image(self) -> None:
+        file_path, _ = QFileDialog.getSaveFileName(
+            self,
+            self.tt("file_dialog_export_plot"),
+            str(project_root() / "simulation_plot.png"),
+            "PNG Files (*.png);;SVG Files (*.svg)",
+        )
+        if not file_path:
+            return
+        self.canvas.figure.savefig(file_path, dpi=220, bbox_inches="tight")
+        self.statusBar().showMessage(self.tt("message_saved", path=file_path))
+
+    def import_material_csv(self, coating: bool) -> None:
+        target = self.coating_csv if coating else self.substrate_csv
+        self._browse_csv(target)
+        if target.text().strip():
+            combo = self.coating_mode if coating else self.substrate_mode
+            self._set_combo_data(combo, "csv")
+            self._sync_material_controls(coating)
+
+    def show_help_dialog(self) -> None:
+        dialog = HelpDialog(self.language_code, self.theme_mode == "dark", self)
+        dialog.exec()
+
+    def show_about_dialog(self) -> None:
+        dialog = AboutDialog(self.language_code, self.theme_mode == "dark", self)
+        dialog.exec()
+
+    def show_extension_placeholder(self) -> None:
+        QMessageBox.information(self, self.tt("menu_extensions"), self.tt("message_extension_placeholder"))
+
+    def show_blaze_geometry(self) -> None:
+        params = self.collect_params()
+        if params.structure_type != "blazed_grating":
+            QMessageBox.information(self, self.tt("calc_blaze_title"), self.tt("message_not_supported"))
+            return
+        theta_b, theta_d, groove_depth = blaze_geometry(
+            params.lambda_c,
+            params.grating_period,
+            params.blaze_order,
+            np.deg2rad(params.theta_i_deg),
+        )
+        QMessageBox.information(
+            self,
+            self.tt("calc_blaze_title"),
+            self.tt(
+                "calc_blaze_body",
+                theta_b=np.rad2deg(theta_b),
+                theta_d=np.rad2deg(theta_d),
+                depth=groove_depth,
+            ),
+        )
+
+    def show_rayleigh_anomalies(self) -> None:
+        params = self.collect_params()
+        if params.structure_type != "blazed_grating":
+            QMessageBox.information(self, self.tt("calc_rayleigh_title"), self.tt("message_not_supported"))
+            return
+        anomalies = rayleigh_anomalies(params)
+        if not anomalies:
+            body = self.tt("calc_rayleigh_empty")
+        else:
+            body = "\n".join(f"m={order} @ {value:.4f} um" for order, value in anomalies)
+        QMessageBox.information(self, self.tt("calc_rayleigh_title"), body)
+
+    def _material_spec(self, coating: bool) -> MaterialSpec:
+        if coating:
+            mode = str(self.coating_mode.currentData())
+            builtin = self.coating_builtin.currentText()
+            csv_path = self.coating_csv.text().strip()
+            n_value = self.coating_n.value()
+            k_value = self.coating_k.value()
+        else:
+            mode = str(self.substrate_mode.currentData())
+            builtin = self.substrate_builtin.currentText()
+            csv_path = self.substrate_csv.text().strip()
+            n_value = self.substrate_n.value()
+            k_value = self.substrate_k.value()
+
+        if mode == "builtin":
+            return MaterialSpec(mode="builtin", builtin_name=builtin)
+        if mode == "csv":
+            return MaterialSpec(mode="csv", csv_path=csv_path)
+        return MaterialSpec(mode="custom", n_value=n_value, k_value=k_value)
+
+    def collect_params(self) -> SimulationParams:
+        return SimulationParams(
+            lambda_start=self.lambda_start.value(),
+            lambda_stop=self.lambda_stop.value(),
+            lambda_points=self.lambda_points.value(),
+            theta_i_deg=self.theta_i.value(),
+            lambda_c=self.lambda_c.value(),
+            line_density=self.line_density.value(),
+            blaze_order=self.blaze_order.value(),
+            n_superstrate=self.n_superstrate.value(),
+            polarization=self.polarization.currentData(),
+            coating=self._material_spec(True),
+            substrate=self._material_spec(False),
+            coating_thickness=self.coating_thickness.value(),
+            n_layers=self.n_layers.value(),
+            n_harmonics=self.n_harmonics.value(),
+            structure_type=self.structure_type.currentData(),
+            duty_cycle=self.duty_cycle.value(),
+            feature_thickness=self.feature_thickness.value(),
+            waveguide_thickness=self.waveguide_thickness.value(),
+            spacer_thickness=self.spacer_thickness.value(),
+            cap_thickness=self.cap_thickness.value(),
+            geometry_samples=self.geometry_samples.value(),
+            use_parallel=self.use_parallel.isChecked(),
+            max_workers=self.max_workers.value(),
+            reference_path=self.diffraction_settings.reference_path if self.diffraction_settings.reference_enabled else "",
+        )
+
+    def _load_reference(self, path: str) -> ReferenceData:
+        if not path:
+            return ReferenceData()
+        return load_reference_data(path)
+
+    def on_run_clicked(self) -> None:
+        try:
+            params = self.collect_params()
+            reference = self._load_reference(params.reference_path)
+        except Exception as exc:
+            self._show_error(self.tt("dialog_error_input"), str(exc))
+            return
+        self._start_thread(run_simulation, self._on_simulation_finished, params, reference)
+
+    def on_convergence_clicked(self) -> None:
+        try:
+            params = self.collect_params()
+            reference = self._load_reference(params.reference_path)
+            layer_values = parse_integer_list(
+                self.diffraction_settings.conv_layers,
+                self.tt("label_conv_layers"),
+                self.language_code,
+            )
+            harmonic_values = parse_integer_list(
+                self.diffraction_settings.conv_harmonics,
+                self.tt("label_conv_harmonics"),
+                self.language_code,
+            )
+            if params.n_layers not in layer_values:
+                layer_values.insert(0, params.n_layers)
+            if params.n_harmonics not in harmonic_values:
+                harmonic_values.insert(0, params.n_harmonics)
+        except Exception as exc:
+            self._show_error(self.tt("dialog_error_input"), str(exc))
+            return
+        self._start_thread(
+            run_convergence_study,
+            self._on_convergence_finished,
+            params,
+            layer_values,
+            harmonic_values,
+            reference,
+        )
+
+    def _start_thread(self, fn, on_success, *args) -> None:
+        if self._thread is not None and self._thread.isRunning():
+            self._show_error(self.tt("dialog_error_running"), self.tt("dialog_error_running_text"))
+            return
+
+        self.run_button.setEnabled(False)
+        self.conv_button.setEnabled(False)
+        self.statusBar().showMessage(self.tt("task_running"))
+        self.log_text.appendPlainText(self.tt("log_task_start"))
+        self._task_started_at = time.perf_counter()
+
+        self._thread = TaskThread(fn, *args)
+        self._thread.progress.connect(self._append_log)
+        self._thread.failed.connect(self._on_task_failed)
+        self._thread.succeeded.connect(on_success)
+        self._thread.finished.connect(self._on_task_complete)
+        self._thread.start()
+
+    def _on_task_complete(self) -> None:
+        self.run_button.setEnabled(True)
+        self.conv_button.setEnabled(True)
+
+    def _on_task_failed(self, traceback_text: str) -> None:
+        self.log_text.appendPlainText(traceback_text)
+        message = traceback_text.splitlines()[-1] if traceback_text.strip() else "Unknown error"
+        self.statusBar().showMessage(self.tt("status_idle"))
+        self._show_error(self.tt("dialog_error_calc"), message)
+
+    def _on_simulation_finished(self, result: SimulationResult) -> None:
+        self._last_task_elapsed = (
+            time.perf_counter() - self._task_started_at if self._task_started_at is not None else 0.0
+        )
+        self._current_result = result
+        self._current_convergence = []
+        params = self.collect_params()
+        self.plot_title.setText(
+            self.tt("plot_title_structure", structure=self.tt(structure_label(result.structure_type)))
+        )
+        self.plot_result(result, params)
+        self.update_summary(result, params)
+        self._append_log(self.tt("log_sim_done"))
+        self._append_log(self.tt("log_elapsed", seconds=self._last_task_elapsed))
+        self.statusBar().showMessage(self.tt("status_sim_done"))
+        self._update_compute_actions()
+
+    def _on_convergence_finished(self, studies: list[ConvergenceEntry]) -> None:
+        self._last_task_elapsed = (
+            time.perf_counter() - self._task_started_at if self._task_started_at is not None else 0.0
+        )
+        self._current_convergence = studies
+        self._current_result = studies[0].result if studies else None
+        params = self.collect_params()
+        self.plot_title.setText(
+            self.tt("plot_title_conv", structure=self.tt(structure_label(params.structure_type)))
+        )
+        self.plot_convergence(studies, params)
+        self.update_convergence_summary(studies, params)
+        self._append_log(self.tt("log_conv_done", count=len(studies)))
+        self._append_log(self.tt("log_elapsed", seconds=self._last_task_elapsed))
+        self.statusBar().showMessage(self.tt("status_conv_done"))
+        self._update_compute_actions()
+
+    def plot_result(
+        self,
+        result: SimulationResult,
+        params: SimulationParams,
+        canvas: PlotCanvas | None = None,
+        sync_popout: bool = True,
+    ) -> None:
+        target_canvas = canvas or self.canvas
+        ax = target_canvas.ax
+        target_canvas.style_axes()
+
+        main_color = "#1D4ED8"
+        te_color = "#0EA5E9"
+        tm_color = "#F97316"
+
+        if params.polarization == "Unpolarized":
+            ax.plot(
+                result.lambda_values,
+                100 * result.by_polarization["te"]["eta_main"],
+                "--",
+                color=te_color,
+                linewidth=1.5,
+                label="TE",
+            )
+            ax.plot(
+                result.lambda_values,
+                100 * result.by_polarization["tm"]["eta_main"],
+                "-.",
+                color=tm_color,
+                linewidth=1.5,
+                label="TM",
+            )
+            ax.plot(
+                result.lambda_values,
+                100 * result.eta_main,
+                "-",
+                color=main_color,
+                linewidth=2.6,
+                label=self.tt("legend_unpolarized"),
+            )
+        else:
+            ax.plot(
+                result.lambda_values,
+                100 * result.eta_main,
+                "-",
+                color=main_color,
+                linewidth=2.6,
+                label=str(params.polarization),
+            )
+
+        ax.scatter([result.peak_wavelength], [100 * result.peak_efficiency], s=44, color="#EF4444", zorder=6)
+        for _, lambda_value in rayleigh_anomalies(params):
+            ax.axvline(lambda_value, color="#D0D5DD", linestyle=":", linewidth=1.0)
+
+        self._plot_reference(ax, result.reference, params)
+        self._finish_plot(
+            target_canvas,
+            ax,
+            result.lambda_values,
+            self._y_values_for_result(result, params),
+            params.blaze_order,
+        )
+        if sync_popout and target_canvas is self.canvas:
+            self._sync_popout_window()
+
+    def plot_convergence(
+        self,
+        studies: list[ConvergenceEntry],
+        params: SimulationParams,
+        canvas: PlotCanvas | None = None,
+        sync_popout: bool = True,
+    ) -> None:
+        target_canvas = canvas or self.canvas
+        ax = target_canvas.ax
+        target_canvas.style_axes()
+        cmap = target_canvas.figure.get_cmap("tab10")
+        y_values: list[np.ndarray] = []
+
+        for index, study in enumerate(studies):
+            line_width = 2.6 if (
+                study.n_layers == params.n_layers and study.n_harmonics == params.n_harmonics
+            ) else 1.4
+            ax.plot(
+                study.result.lambda_values,
+                100 * study.result.eta_main,
+                color=cmap(index % 10),
+                linewidth=line_width,
+                label=f"L{study.n_layers} / H{study.n_harmonics}",
+            )
+            y_values.append(100 * study.result.eta_main)
+
+        if studies:
+            self._plot_reference(ax, studies[0].result.reference, params)
+            for _, lambda_value in rayleigh_anomalies(params):
+                ax.axvline(lambda_value, color="#D0D5DD", linestyle=":", linewidth=1.0)
+            self._finish_plot(target_canvas, ax, studies[0].result.lambda_values, y_values, params.blaze_order)
+        if sync_popout and target_canvas is self.canvas:
+            self._sync_popout_window()
+
+    def _plot_reference(self, ax, reference: ReferenceData, params: SimulationParams) -> None:
+        if not reference.loaded:
+            return
+        if params.polarization == "TE" and reference.te_lambda.size:
+            ax.scatter(
+                reference.te_lambda,
+                100 * reference.te_main_curve,
+                s=16,
+                facecolors="none",
+                edgecolors="#111827",
+                label=self.tt("reference_te"),
+            )
+        elif params.polarization == "TM" and reference.tm_lambda.size:
+            ax.scatter(
+                reference.tm_lambda,
+                100 * reference.tm_main_curve,
+                s=16,
+                facecolors="none",
+                edgecolors="#111827",
+                label=self.tt("reference_tm"),
+            )
+        elif params.polarization == "Unpolarized":
+            if reference.te_lambda.size:
+                ax.scatter(
+                    reference.te_lambda,
+                    100 * reference.te_main_curve,
+                    s=16,
+                    facecolors="none",
+                    edgecolors="#0EA5E9",
+                    label=self.tt("reference_te"),
+                )
+            if reference.tm_lambda.size:
+                ax.scatter(
+                    reference.tm_lambda,
+                    100 * reference.tm_main_curve,
+                    s=16,
+                    facecolors="none",
+                    edgecolors="#F97316",
+                    label=self.tt("reference_tm"),
+                )
+
+    def _finish_plot(
+        self,
+        canvas: PlotCanvas,
+        ax,
+        lambda_values: np.ndarray,
+        y_arrays: list[np.ndarray] | np.ndarray,
+        target_order: int,
+    ) -> None:
+        if isinstance(y_arrays, np.ndarray):
+            all_y = y_arrays.reshape(-1)
+        else:
+            all_y = np.concatenate([np.ravel(item) for item in y_arrays]) if y_arrays else np.array([])
+
+        x_min, x_max, default_y_min, default_y_max = self._compute_default_axis_limits(lambda_values, all_y)
+        if self.diffraction_settings.axis_auto:
+            y_min = default_y_min
+            y_max = default_y_max
+            self.diffraction_settings.axis_x_min = x_min
+            self.diffraction_settings.axis_x_max = x_max
+            self.diffraction_settings.axis_y_min = y_min
+            self.diffraction_settings.axis_y_max = y_max
+        else:
+            x_min = self.diffraction_settings.axis_x_min
+            x_max = self.diffraction_settings.axis_x_max
+            y_min = self.diffraction_settings.axis_y_min
+            y_max = self.diffraction_settings.axis_y_max
+            if x_max <= x_min or y_max <= y_min:
+                x_min, x_max, y_min, y_max = (
+                    float(lambda_values[0]),
+                    float(lambda_values[-1]),
+                    default_y_min,
+                    default_y_max,
+                )
+
+        ax.set_xlabel(self.tt("axis_wavelength"), labelpad=12)
+        ax.set_ylabel(self.tt("plot_ylabel", order=target_order), labelpad=14)
+        ax.xaxis.label.set_fontfamily(self.font_family)
+        ax.yaxis.label.set_fontfamily(self.font_family)
+        for item in (*ax.get_xticklabels(), *ax.get_yticklabels()):
+            item.set_fontfamily(self.font_family)
+        ax.set_xlim(x_min, x_max)
+        ax.set_ylim(y_min, y_max)
+        legend = ax.legend(loc="best", frameon=False)
+        if legend is not None:
+            for text in legend.get_texts():
+                text.set_fontfamily(self.font_family)
+        canvas.figure.subplots_adjust(left=0.15, right=0.985, bottom=0.24, top=0.95)
+        canvas.draw_idle()
+
+    def _y_values_for_result(self, result: SimulationResult, params: SimulationParams) -> list[np.ndarray]:
+        curves = [100 * result.eta_main]
+        if params.polarization == "Unpolarized":
+            curves.append(100 * result.by_polarization["te"]["eta_main"])
+            curves.append(100 * result.by_polarization["tm"]["eta_main"])
+        if result.reference.loaded:
+            if params.polarization == "TE" and result.reference.te_main_curve.size:
+                curves.append(100 * result.reference.te_main_curve)
+            elif params.polarization == "TM" and result.reference.tm_main_curve.size:
+                curves.append(100 * result.reference.tm_main_curve)
+            else:
+                if result.reference.te_main_curve.size:
+                    curves.append(100 * result.reference.te_main_curve)
+                if result.reference.tm_main_curve.size:
+                    curves.append(100 * result.reference.tm_main_curve)
+        return curves
+
+    def update_summary(self, result: SimulationResult, params: SimulationParams) -> None:
+        center = result.center_index
+        metrics = self.tt(
+            "summary_metrics",
+            structure=self.tt(structure_label(result.structure_type)),
+            peak=100 * result.peak_efficiency,
+            wavelength=result.peak_wavelength,
+            r=100 * result.total_reflectance[center],
+        )
+        if self._last_task_elapsed > 0:
+            metrics = f"{metrics} | {self.tt('summary_elapsed_short', seconds=self._last_task_elapsed)}"
+        self.summary_metrics.setText(metrics)
+
+        lines = []
+        if self._last_task_elapsed > 0:
+            lines.append(self.tt("summary_elapsed", seconds=self._last_task_elapsed))
+        lines.extend([
+            self.tt("summary_target_order", order=result.target_order),
+            self.tt("summary_layer_material", label=params.coating.label),
+            self.tt("summary_substrate_material", label=params.substrate.label),
+            self.tt("summary_structure_height", value=result.structure_height),
+            self.tt(
+                "summary_balance",
+                r=100 * result.total_reflectance[center],
+                t=100 * result.bottom_flux[center],
+                a=100 * result.absorption_loss[center],
+            ),
+            self.tt("summary_passivity", value=result.max_passivity_excess),
+        ])
+
+        if result.structure_type == "blazed_grating":
+            lines.extend(
+                [
+                    self.tt("summary_blaze_angle", value=result.theta_b_deg),
+                    self.tt("summary_diffraction_angle", value=result.theta_d_deg),
+                    self.tt("summary_groove_depth", value=result.groove_depth),
+                    self.tt(
+                        "summary_conformal",
+                        normal=result.coating_normal_thickness,
+                        vertical=result.coating_vertical_thickness,
+                    ),
+                    self.tt("summary_geom_samples", value=result.geometry_samples),
+                ]
+            )
+        elif result.structure_type == "gmr_filter":
+            lines.extend(
+                [
+                    self.tt("summary_duty", value=params.duty_cycle),
+                    self.tt("summary_feature", value=params.feature_thickness),
+                    self.tt("summary_waveguide", value=params.waveguide_thickness),
+                    self.tt("summary_cap", value=params.cap_thickness),
+                ]
+            )
+        elif result.structure_type == "metal_wire_grid":
+            lines.extend(
+                [
+                    self.tt("summary_duty", value=params.duty_cycle),
+                    self.tt("summary_feature", value=params.feature_thickness),
+                    self.tt("summary_cap", value=params.cap_thickness),
+                ]
+            )
+        elif result.structure_type == "metasurface_1d":
+            lines.extend(
+                [
+                    self.tt("summary_duty", value=params.duty_cycle),
+                    self.tt("summary_feature", value=params.feature_thickness),
+                    self.tt("summary_spacer", value=params.spacer_thickness),
+                    self.tt("summary_cap", value=params.cap_thickness),
+                ]
+            )
+
+        anomalies = rayleigh_anomalies(params)
+        if anomalies:
+            anomaly_text = ", ".join(f"m={order} @ {lam:.4f} um" for order, lam in anomalies[:6])
+            lines.append(self.tt("summary_rayleigh", text=anomaly_text))
+
+        reference = result.reference
+        if reference.loaded:
+            lines.append(self.tt("summary_reference", name=Path(reference.file_path).name))
+            if reference.te_main_compare is not None and reference.te_total_compare is not None:
+                lines.extend(self._comparison_lines("TE", reference.te_main_compare, reference.te_total_compare))
+            if reference.tm_main_compare is not None and reference.tm_total_compare is not None:
+                lines.extend(self._comparison_lines("TM", reference.tm_main_compare, reference.tm_total_compare))
+
+        self.summary_text.setPlainText("\n".join(lines))
+
+    def update_convergence_summary(self, studies: list[ConvergenceEntry], params: SimulationParams) -> None:
+        if not studies:
+            self.summary_metrics.setText(self.tt("waiting_compute"))
+            self.summary_text.clear()
+            return
+
+        base = next(
+            (
+                item
+                for item in studies
+                if item.n_layers == params.n_layers and item.n_harmonics == params.n_harmonics
+            ),
+            studies[0],
+        )
+        self.summary_metrics.setText(
+            self.tt(
+                "conv_metrics",
+                structure=self.tt(structure_label(params.structure_type)),
+                count=len(studies),
+                layers=params.n_layers,
+                harmonics=params.n_harmonics,
+            )
+        )
+        if self._last_task_elapsed > 0:
+            self.summary_metrics.setText(
+                f"{self.summary_metrics.text()} | {self.tt('summary_elapsed_short', seconds=self._last_task_elapsed)}"
+            )
+
+        scored: list[tuple[float, ConvergenceEntry]] = []
+        for entry in studies:
+            score = self._comparison_score(entry.result)
+            if score == 0.0 and not entry.result.reference.loaded:
+                score = abs(entry.result.peak_efficiency - base.result.peak_efficiency)
+            scored.append((score, entry))
+        scored.sort(key=lambda item: item[0])
+        best = scored[0][1]
+
+        lines = []
+        if self._last_task_elapsed > 0:
+            lines.append(self.tt("summary_elapsed", seconds=self._last_task_elapsed))
+        lines.extend([
+            self.tt("status_conv_done"),
+            self.tt(
+                "conv_line_base",
+                layers=base.n_layers,
+                harmonics=base.n_harmonics,
+                peak=100 * base.result.peak_efficiency,
+                wavelength=base.result.peak_wavelength,
+            ),
+            self.tt("conv_line_best", layers=best.n_layers, harmonics=best.n_harmonics),
+        ])
+        for entry in studies[: min(8, len(studies))]:
+            line = self.tt(
+                "conv_line_item",
+                layers=entry.n_layers,
+                harmonics=entry.n_harmonics,
+                peak=100 * entry.result.peak_efficiency,
+                excess=entry.result.max_passivity_excess,
+            )
+            if entry.result.reference.loaded and entry.result.reference.te_main_compare is not None:
+                suffix = "TE main RMSE"
+                line += f" | {suffix} {100 * entry.result.reference.te_main_compare.rmse:.2f}%"
+            if entry.result.reference.loaded and entry.result.reference.tm_main_compare is not None:
+                suffix = "TM main RMSE"
+                line += f" | {suffix} {100 * entry.result.reference.tm_main_compare.rmse:.2f}%"
+            lines.append(line)
+        self.summary_text.setPlainText("\n".join(lines))
+
+    def _comparison_lines(self, label: str, main_compare, total_compare) -> list[str]:
+        return [
+            self.tt(
+                "summary_compare_main",
+                label=label,
+                lmin=main_compare.lambda_min,
+                lmax=main_compare.lambda_max,
+                count=main_compare.sample_count,
+                rmse=100 * main_compare.rmse,
+                mae=100 * main_compare.mae,
+                bias=100 * main_compare.bias,
+                p95=100 * main_compare.p95_abs,
+                max_abs=100 * main_compare.max_abs,
+                r2=main_compare.r2,
+                peak_shift=main_compare.peak_shift_nm,
+                peak_err=100 * main_compare.peak_value_error,
+            ),
+            self.tt(
+                "summary_compare_total",
+                label=label,
+                lmin=total_compare.lambda_min,
+                lmax=total_compare.lambda_max,
+                count=total_compare.sample_count,
+                rmse=100 * total_compare.rmse,
+                mae=100 * total_compare.mae,
+                bias=100 * total_compare.bias,
+                p95=100 * total_compare.p95_abs,
+                max_abs=100 * total_compare.max_abs,
+                r2=total_compare.r2,
+            ),
+        ]
+
+    def _comparison_score(self, result: SimulationResult) -> float:
+        reference = result.reference
+        score = 0.0
+        for item in (
+            reference.te_main_compare,
+            reference.te_total_compare,
+            reference.tm_main_compare,
+            reference.tm_total_compare,
+        ):
+            if item is not None:
+                score += item.rmse
+        return score
+
+    def _append_log(self, text: str) -> None:
+        self.log_text.appendPlainText(text)
+
+    def _show_error(self, title: str, text: str) -> None:
+        QMessageBox.critical(self, title, text)
+
+
+def parse_integer_list(raw_text: str, label_text: str, language: LanguageCode = "zh") -> list[int]:
+    tokens = [token for token in re.split(r"[,;，、\s]+", raw_text.strip()) if token]
+    if not tokens:
+        raise ValueError(t(language, "parse_empty", label=label_text))
+    values: list[int] = []
+    for token in tokens:
+        try:
+            value = int(round(float(token)))
+        except ValueError as exc:
+            raise ValueError(t(language, "parse_invalid", label=label_text, token=token)) from exc
+        if value < 1:
+            raise ValueError(t(language, "parse_positive", label=label_text))
+        values.append(value)
+    return values

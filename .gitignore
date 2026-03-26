@@ -1,0 +1,32 @@
+# Python 缓存与环境
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+
+# MATLAB 缓存与垃圾文件
+*.asv
+*.m~
+slprj/
+sfprj/
+*.mexw64
+
+# 数据文件 (如果你不想把太大的测试数据传上去，可以取消下面这行的注释)
+# *.mat
+
+# IDE与系统垃圾
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+
+# 💡 拦截打包产生的巨大垃圾（就是它们惹的祸！）
+build/
+dist/
+*.exe
+*.zip
+*.pkg
+*.spec
+*.tif
+*.png
